@@ -4,14 +4,15 @@ from typing import Dict, List, Tuple, Union
 from xml.dom.minidom import Node, Document, Element
 
 from builderer import Config
-from builderer.details.as_iterator import str_iter, str_scalar
+from builderer.details.as_iterator import str_scalar
 from builderer.details.target_artifact import get_target_artifact_subpath
 from builderer.details.package import Package
 from builderer.details.targets.cc_binary import CCBinary
 from builderer.details.targets.cc_library import CCLibrary
 from builderer.details.targets.cc_shared_library import CCSharedLibrary
+from builderer.details.targets.copy_files import CopyFiles
 from builderer.details.targets.target import BuildTarget
-from builderer.details.variable_expansion import resolve_conditionals, bake_config
+from builderer.details.variable_expansion import bake_variants, resolve_conditionals
 from builderer.details.workspace import Workspace
 from builderer.generators.msbuild.settings import (
     CL_SWITCHES,
@@ -122,11 +123,7 @@ class MsBuildProject:
         self.vcxproj_path = get_vcxproj_path(config, target)
         self.filters_path = get_filters_path(config, target)
         self.project_guid = get_project_guid(target)
-        self.build_configs = [
-            bake_config(config=self.base_config, architecture=a, build_config=c)
-            for a in str_iter(self.base_config.architecture)
-            for c in str_iter(self.base_config.build_config)
-        ]
+        self.build_configs = bake_variants(self.base_config)
 
     def __call__(self):
         self.project_root.mkdir(parents=True, exist_ok=True)
@@ -154,6 +151,8 @@ class MsBuildProject:
                 for file in files
             ]
         )
+        if not all_files:
+            return
         common_dir = Path(os.path.commonpath(all_files))
         filter_dirs = sorted(
             {
@@ -190,6 +189,8 @@ class MsBuildProject:
             return "DynamicLibrary"
         elif isinstance(self.target, CCBinary):
             return "Application"
+        elif isinstance(self.target, CopyFiles):
+            return "Utility"
         else:
             raise RuntimeError("Unsupported target type")
 
@@ -225,6 +226,10 @@ class MsBuildProject:
         append_text_element(xgroup, "ProjectGuid", self.project_guid)
         append_text_element(xgroup, "UseMultiToolTask", "true")
         append_text_element(xgroup, "EnforceProcessCountAcrossBuilds", "true")
+        # Visual Studio can't see what the copy target reads, so without this it
+        # considers the project up to date and never copies a changed file
+        if isinstance(self.target, CopyFiles):
+            append_text_element(xgroup, "DisableFastUpToDateCheck", "true")
 
     def _append_dependencies(self, xparent: ParentNode):
         # Only linked targets carry edges, referencing their full transitive lib
@@ -268,6 +273,17 @@ class MsBuildProject:
                 "Include", as_msft_path(os.path.relpath(file, self.project_root))
             )
 
+    def _output_dir(self, config: Config) -> Path:
+        if isinstance(self.target, CopyFiles):
+            return Path(self.target.resolve_output_dir(config))
+        return get_target_artifact_subpath(
+            config=config, package_name=self.package.name, target=self.target
+        ).parent
+
+    # An escaped path relative to the project directory
+    def _project_path(self, path: Union[str, Path]) -> str:
+        return msbuild_escape(as_msft_path(os.path.relpath(path, self.project_root)))
+
     def _append_config_properties(self, xparent: ParentNode, config: Config):
         xgroup = append_element(xparent, "PropertyGroup")
         xgroup.setAttribute(
@@ -276,22 +292,19 @@ class MsBuildProject:
         )
         xgroup.setAttribute("Label", "Configuration")
         append_text_element(xgroup, "ConfigurationType", self.configuration_type)
-        runtime = self._compile_properties(config)[0].get("RuntimeLibrary")
-        append_text_element(
-            xgroup,
-            "UseDebugLibraries",
-            "true" if runtime in DEBUG_RUNTIME_LIBRARIES else "false",
-        )
+        if self.requires_comnpiling:
+            runtime = self._compile_properties(config)[0].get("RuntimeLibrary")
+            append_text_element(
+                xgroup,
+                "UseDebugLibraries",
+                "true" if runtime in DEBUG_RUNTIME_LIBRARIES else "false",
+            )
         append_text_element(xgroup, "PlatformToolset", self.version.platform_toolset)
         append_text_element(xgroup, "CharacterSet", self.CHARACTER_SET)
-        artifact_subpath = get_target_artifact_subpath(
-            config=config, package_name=self.package.name, target=self.target
-        )
-        out_path = as_msft_path(
-            os.path.relpath(artifact_subpath.parent, self.project_root)
-        )
         append_text_element(
-            xgroup, "OutDir", f"$(ProjectDir)\\{msbuild_escape(out_path)}\\"
+            xgroup,
+            "OutDir",
+            f"$(ProjectDir)\\{self._project_path(self._output_dir(config))}\\",
         )
         append_text_element(
             xgroup,
@@ -321,7 +334,7 @@ class MsBuildProject:
         # artifact path so it lands exactly where the artifact is expected. This
         # group must follow Microsoft.Cpp.props, which assigns TargetExt from
         # ConfigurationType unconditionally.
-        if not self.configuration_type:
+        if not self.configuration_type or isinstance(self.target, CopyFiles):
             return
         artifact_subpath = get_target_artifact_subpath(
             config=config, package_name=self.package.name, target=self.target
@@ -459,6 +472,31 @@ class MsBuildProject:
         for k, v in project_properties.items():
             append_text_element(xgroup, k, v)
 
+    def _append_copy_files(self, xparent: ParentNode):
+        assert isinstance(self.target, CopyFiles)
+        for config in self.build_configs:
+            xgroup = append_element(xparent, "ItemGroup")
+            xgroup.setAttribute(
+                "Condition",
+                f"'$(Configuration)|$(Platform)'=='{config.build_config}|{config.architecture}'",
+            )
+            for src, dst in self.target.resolve_files(
+                self.workspace, self.package, config
+            ):
+                xfile = append_element(xgroup, "CopiedFile")
+                xfile.setAttribute("Include", self._project_path(src))
+                append_text_element(xfile, "Destination", self._project_path(dst))
+        xtarget = append_element(xparent, "Target")
+        xtarget.setAttribute("Name", "CopyFiles")
+        xtarget.setAttribute("AfterTargets", "Build")
+        xcopy = append_element(xtarget, "Copy")
+        xcopy.setAttribute("SourceFiles", "@(CopiedFile)")
+        xcopy.setAttribute("DestinationFiles", "@(CopiedFile->'%(Destination)')")
+        # Skips files whose size and timestamp both match. The native
+        # CopyFileToFolders item skips any newer destination, which would keep
+        # another architecture's file when they share an output_dir.
+        xcopy.setAttribute("SkipUnchangedFiles", "true")
+
     def _append_project(self, xparent: ParentNode):
         xproj = append_element(xparent, "Project")
         xproj.setAttribute("DefaultTargets", "Build")
@@ -507,3 +545,5 @@ class MsBuildProject:
         append_element(xproj, "Import").setAttribute(
             "Project", "$(VCTargetsPath)\\Microsoft.Cpp.targets"
         )
+        if isinstance(self.target, CopyFiles):
+            self._append_copy_files(xproj)

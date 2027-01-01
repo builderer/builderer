@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Iterator, Tuple
 
+from builderer.details.targets.copy_files import CopyFiles
 from builderer.details.targets.target import (
     BuildTarget,
     PreBuildTarget,
@@ -91,5 +92,10 @@ class CCLibrary(BuildTarget):
 
 
 # A cc_library links other cc_libraries and may source inputs from repositories
-# or generated-file (prebuild) targets.
-CCLibrary.allowed_deps_types = (CCLibrary, RepositoryTarget, PreBuildTarget)
+# or generated-file (prebuild) targets. copy_files supplies what it needs at runtime.
+CCLibrary.allowed_deps_types = (
+    CCLibrary,
+    CopyFiles,
+    RepositoryTarget,
+    PreBuildTarget,
+)

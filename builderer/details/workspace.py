@@ -18,6 +18,7 @@ from builderer.details.naming import (
     check_target_package_aliasing,
 )
 from builderer.details.package import Package
+from builderer.details.targets.file_group import FileGroup
 from builderer.details.targets.target import Target, BuildTarget
 from builderer.details.variable_expansion import resolve_conditionals, resolve_variables
 
@@ -191,7 +192,7 @@ class Workspace:
                 target.__dict__[key] = resolve_conditionals(
                     config=config,
                     value=value,
-                    permissive=isinstance(target, BuildTarget),
+                    permissive=isinstance(target, (BuildTarget, FileGroup)),
                 )
         # Filter out empty packages
         self._filter_empty_packages()
@@ -235,15 +236,17 @@ class Workspace:
         # Glob path fields before hashing so the hash sees the actual file list.
         target_root = Path(target.workspace_root)
         for field, attr in target.get_all_path_fields():
-            if target.sandbox and any(isinstance(v, ConditionalValue) for v in attr):
+            if not isinstance(target, FileGroup) and any(
+                isinstance(v, ConditionalValue) for v in attr
+            ):
                 raise ValueError(
-                    f"{package.name}:{target.name}.{field}: sandboxed targets "
-                    f"cannot have build_config/architecture conditionals in path fields"
+                    f"{package.name}:{target.name}.{field}: only file_group can "
+                    f"have build_config/architecture conditionals in path fields"
                 )
         for _, attr in target.get_file_path_fields():
-            attr[:] = glob_with_exclusions(target_root, attr, Path.is_file)
+            attr[:] = glob_with_exclusions(config, target_root, attr, Path.is_file)
         for _, attr in target.get_dir_path_fields():
-            attr[:] = glob_with_exclusions(target_root, attr, Path.is_dir)
+            attr[:] = glob_with_exclusions(config, target_root, attr, Path.is_dir)
         # Compute sandbox hash from the rule description plus mtime/size of every
         # declared input file. mtime semantics match make: touching invalidates.
         if target.sandbox:

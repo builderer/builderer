@@ -6,6 +6,7 @@ from builderer.details.targets.apple_application import AppleApplication
 from builderer.details.targets.cc_binary import CCBinary
 from builderer.details.targets.cc_library import CCLibrary
 from builderer.details.targets.cc_shared_library import CCSharedLibrary
+from builderer.details.targets.copy_files import CopyFiles
 from builderer.details.targets.file_group import FileGroup
 from builderer.details.targets.generate_files import GenerateFiles
 from builderer.details.targets.git_repository import GitRepository
@@ -32,6 +33,9 @@ class BuiltinRules:
 
     def file_group(self, **kwargs):
         self.outer.add_target(target_type=FileGroup, **kwargs)
+
+    def copy_files(self, **kwargs):
+        self.outer.add_target(target_type=CopyFiles, **kwargs)
 
     def cc_library(self, **kwargs):
         self.outer.add_target(target_type=CCLibrary, **kwargs)

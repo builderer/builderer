@@ -53,7 +53,7 @@ def object_subpaths(
     if not normalized:
         return None, {}
     ancestor = os.path.commonpath([os.path.dirname(p) for p in normalized.values()])
-    return ancestor, {
+    return Path(ancestor).as_posix(), {
         src: Path(os.path.relpath(path, ancestor)).as_posix()
         for src, path in normalized.items()
     }

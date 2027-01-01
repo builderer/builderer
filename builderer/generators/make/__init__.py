@@ -14,7 +14,7 @@ from builderer.generators.make.utils import (
     is_apple_platform,
     is_header_only_library,
 )
-from builderer.details.variable_expansion import bake_config
+from builderer.details.variable_expansion import bake_variants
 from builderer.details.as_iterator import str_scalar
 
 SUPPORTED_TOOLCHAINS = TOOLCHAIN_TOOLS.keys()
@@ -50,12 +50,7 @@ class MakeGenerator:
     def __call__(self):
         makefile = RootMakefile(config=self.base_config, workspace=self.workspace)
         makefile()
-        configs = [
-            bake_config(self.base_config, architecture=a, build_config=c)
-            for a in str_iter(self.base_config.architecture)
-            for c in str_iter(self.base_config.build_config)
-        ]
-        for config in configs:
+        for config in bake_variants(self.base_config):
             mk_root = Path(
                 build_config_root(
                     config.build_root,

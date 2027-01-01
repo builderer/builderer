@@ -168,8 +168,8 @@ a builderer conditional.
 
 A general-purpose, declaration-only target: a set of files selected by globs whose
 directory layout is preserved relative to `strip_prefix`. It builds nothing of its
-own; other targets consume it — today, an [`apple_application`](#apple_application)'s
-`resources`.
+own; other targets consume it — an [`apple_application`](#apple_application)'s
+`resources` or a [`copy_files`](#copy_files)'s `files`.
 
 ```python
 pkg.file_group(
@@ -186,13 +186,15 @@ pkg.file_group(
 **Fields:**
 
 - `srcs` — package-relative globs (with `!` excludes), exactly like a library's
-  `srcs`. May reference generated/fetched inputs via `{Package:target}`.
+  `srcs`. May reference generated/fetched inputs via `{Package:target}`. Unlike a
+  library's, they may also differ per `architecture` and `build_config`, as may
+  `strip_prefix` (see [`copy_files`](#copy_files) for an example).
 - `strip_prefix` (optional) — the prefix removed from each matched source to form
   its destination: `dst` is the source's path relative to `strip_prefix`, with the
   rest of the path preserved. Defaults to the package root (strips nothing, so the
   full package-relative path is kept). Matching normalizes paths (`..`, `.`,
   trailing slashes), so it is never a naive string prefix. A file directly under
-  `strip_prefix` lands flat at the resources root; nested files keep their
+  `strip_prefix` lands flat at the destination root; nested files keep their
   sub-structure.
 - `condition` (optional) — gates the whole group per platform/toolchain, like any
   target.
@@ -212,6 +214,60 @@ pkg.file_group(
     deps = [":gen_icons"],
 )
 ```
+
+### copy_files
+
+Copies [`file_group`](#file_group)s into a directory during the native build, e.g. to
+place assets or prebuilt DLLs beside the binary that loads them:
+
+```python
+pkg.file_group(
+    name = "sdk_runtime",
+    strip_prefix = Switch(
+        Case(Condition(architecture="x64"),   "{MyPackage:SdkRepo}/bin/x64"),
+        Case(Condition(architecture="ARM64"), "{MyPackage:SdkRepo}/bin/arm64"),
+    ),
+    srcs = [
+        Switch(
+            Case(Condition(architecture="x64"),   "{MyPackage:SdkRepo}/bin/x64/*.dll"),
+            Case(Condition(architecture="ARM64"), "{MyPackage:SdkRepo}/bin/arm64/*.dll"),
+        ),
+        Optional(Condition(build_config="release"), "!**/*Debug.dll"),
+    ],
+    deps = [":SdkRepo"],
+)
+
+pkg.copy_files(
+    name = "deploy_sdk",
+    files = [":sdk_runtime"],
+    output_dir = Switch(
+        Case(Condition(build_config="debug"),   "Out/debug"),
+        Case(Condition(build_config="release"), "Out/release"),
+    ),
+)
+
+pkg.cc_library(
+    name = "sdk",
+    hdrs = ["{MyPackage:SdkRepo}/include/*.h"],
+    deps = [":SdkRepo", ":deploy_sdk"],   # whatever links sdk also deploys it
+)
+```
+
+**Fields:**
+
+- `files` (required) — a list of `file_group` target labels. Each group's files keep
+  their layout relative to the group's `strip_prefix`. Labels are folded into `deps`.
+- `output_dir` (required) — the destination directory, relative to the workspace root
+  like `output_path`.
+
+**Notes:**
+
+- Building a `cc_binary` or `cc_shared_library` also brings every `copy_files` it
+  depends on, directly or through libraries, up to date. A new copy never relinks it.
+- Two targets writing the same file is an error at generate time.
+- Files that leave a group are not deleted from `output_dir`.
+- **Generators:** make and MSBuild. The Xcode generator does not support it; an
+  `apple_application` bundles files through its `resources` instead.
 
 ### metal_library
 
@@ -410,6 +466,8 @@ pkg.https_repository(
 
 `sha256` must be a 64-character hexadecimal SHA-256 digest.
 
+The archive format follows from the URL's extension: `.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`/`.tbz2`/`.tbz`, `.tar.xz`/`.txz`, or a zip-based package (`.nupkg`, `.whl`, `.jar`, `.aar`).
+
 ### Patching repositories
 
 Repository rules accept `patches`, a list of git-style diffs applied in order to the fetched source:
@@ -507,13 +565,15 @@ pkg.cc_binary(
 
 Builderer validates every **direct** dependency edge against the consumer's type (the transitive closure is unrestricted) and raises on a disallowed edge:
 
-| Target                                       | May directly depend on                                                                               |
-|----------------------------------------------|------------------------------------------------------------------------------------------------------|
-| `cc_library`, `swift_cc_module`              | `cc_library`, `git_repository`, `https_repository`, `generate_files`                                 |
-| `cc_binary`, `cc_shared_library`             | `cc_library`, `cc_shared_library`, `git_repository`, `https_repository`, `generate_files`            |
-| `swift_library`, `swift_binary`              | `swift_library`, `swift_cc_module`, `git_repository`, `https_repository`, `generate_files`           |
-| `apple_application`                          | `cc_binary`, `swift_binary`, `metal_library`, `git_repository`, `https_repository`, `generate_files` |
-| `metal_library`, `generate_files`            | `git_repository`, `https_repository`, `generate_files`                                               |
+| Target                                          | May directly depend on                                                                                  |
+|-------------------------------------------------|---------------------------------------------------------------------------------------------------------|
+| `cc_library`                                    | `cc_library`, `copy_files`, `git_repository`, `https_repository`, `generate_files`                      |
+| `swift_cc_module`                               | `cc_library`, `git_repository`, `https_repository`, `generate_files`                                    |
+| `cc_binary`, `cc_shared_library`                | `cc_library`, `cc_shared_library`, `copy_files`, `git_repository`, `https_repository`, `generate_files` |
+| `swift_library`, `swift_binary`                 | `swift_library`, `swift_cc_module`, `git_repository`, `https_repository`, `generate_files`              |
+| `apple_application`                             | `cc_binary`, `swift_binary`, `metal_library`, `git_repository`, `https_repository`, `generate_files`    |
+| `copy_files`                                    | `file_group`                                                                                            |
+| `file_group`, `metal_library`, `generate_files` | `git_repository`, `https_repository`, `generate_files`                                                  |
 
 Notably, Swift targets cannot depend on a `cc_library` directly — bridge it through a [`swift_cc_module`](#swift_cc_module).
 
