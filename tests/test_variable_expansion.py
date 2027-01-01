@@ -52,6 +52,18 @@ class TestResolveVariables(unittest.TestCase):
             resolve_variables(cfg, {"x": "1"}, ["a{x}", "b{x}"]), ["a1", "b1"]
         )
 
+    def test_resolve_variables_substitutes_into_conditionals_without_mutating(self):
+        # conditionals are shared between targets, each with its own variables
+        cfg = make_config()
+        opt = Optional(Condition(build_config="debug"), "{x}/a")
+        sw = Switch(Case(Condition(architecture="x64"), "{x}/b", "{x}/c"))
+        resolved = resolve_variables(cfg, {"x": "1"}, [opt, sw])
+        baked = bake_config(cfg, architecture="x64", build_config="debug")
+        self.assertEqual(resolve_conditionals(baked, resolved), ["1/a", "1/b", "1/c"])
+        self.assertEqual(
+            resolve_conditionals(baked, [opt, sw]), ["{x}/a", "{x}/b", "{x}/c"]
+        )
+
 
 class TestBakeConfig(unittest.TestCase):
     def test_bake_config_collapses_lists_to_the_chosen_scalars(self):

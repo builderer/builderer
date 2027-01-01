@@ -9,10 +9,12 @@ archive I/O.
 
 import hashlib
 import io
+import shutil
 import tarfile
 import tempfile
 import unittest
 import urllib.request
+import zipfile
 from pathlib import Path
 from textwrap import dedent
 from unittest import mock
@@ -34,9 +36,27 @@ def _targz_bytes():
     return buf.getvalue()
 
 
-def _repo(sha256, sandbox_root, patches=[]):
+def _zip_bytes(entries):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w") as zf:
+        for name, data in entries.items():
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+def _tarbz2_bytes():
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:bz2") as tar:
+        data = b"bzip"
+        info = tarfile.TarInfo(name="pkgroot/file.txt")
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def _repo(sha256, sandbox_root, patches=[], url="https://example.com/pkg.tar.gz"):
     repo = HttpsRepository(
-        url="https://example.com/pkg.tar.gz",
+        url=url,
         sha256=sha256,
         name="dep",
         workspace_root="pkg",
@@ -106,3 +126,52 @@ class TestHttpsRepositoryPreBuild(unittest.TestCase):
                 repo.do_pre_build()
             # patch paths are relative to the unwrapped archive root
             self.assertEqual((sandbox / "file.txt").read_text(), "hello patched\n")
+
+    def test_do_pre_build_extracts_nupkg_without_mutating_shutil(self):
+        formats_before = shutil.get_unpack_formats()
+        archive = _zip_bytes(
+            {
+                "[Content_Types].xml": b"<Types/>",
+                "build/native/include/d3d12.h": b"#define D3D12_SDK_VERSION 620\n",
+                "build/native/bin/x64/D3D12Core.dll": b"MZ",
+            }
+        )
+        for url in [
+            "https://example.com/microsoft.direct3d.d3d12.1.620.2.nupkg",
+            "https://example.com/PACKAGE.NUPKG",
+            "https://example.com/lib-1.0-py3-none-any.whl",
+        ]:
+            with self.subTest(url=url):
+                with tempfile.TemporaryDirectory() as scratch:
+                    sandbox = Path(scratch) / "sb"
+                    with mock.patch.object(
+                        urllib.request, "urlopen", lambda request: io.BytesIO(archive)
+                    ):
+                        repo = _repo(
+                            hashlib.sha256(archive).hexdigest(), sandbox, url=url
+                        )
+                        repo.do_pre_build()
+                    self.assertEqual(
+                        (sandbox / "build/native/include/d3d12.h").read_text(),
+                        "#define D3D12_SDK_VERSION 620\n",
+                    )
+                    self.assertEqual(
+                        (sandbox / "build/native/bin/x64/D3D12Core.dll").read_bytes(),
+                        b"MZ",
+                    )
+        self.assertEqual(shutil.get_unpack_formats(), formats_before)
+
+    def test_do_pre_build_extracts_tbz_archive(self):
+        archive = _tarbz2_bytes()
+        with tempfile.TemporaryDirectory() as scratch:
+            sandbox = Path(scratch) / "sb"
+            with mock.patch.object(
+                urllib.request, "urlopen", lambda request: io.BytesIO(archive)
+            ):
+                repo = _repo(
+                    hashlib.sha256(archive).hexdigest(),
+                    sandbox,
+                    url="https://example.com/pkg.tbz",
+                )
+                repo.do_pre_build()
+            self.assertEqual((sandbox / "file.txt").read_text(), "bzip")

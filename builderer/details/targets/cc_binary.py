@@ -2,6 +2,7 @@ from typing import Iterator, Tuple
 
 from builderer.details.targets.cc_library import CCLibrary
 from builderer.details.targets.cc_shared_library import CCSharedLibrary
+from builderer.details.targets.copy_files import CopyFiles
 from builderer.details.targets.target import (
     BuildTarget,
     PreBuildTarget,
@@ -43,6 +44,7 @@ class CCBinary(BuildTarget):
 CCBinary.allowed_deps_types = (
     CCLibrary,
     CCSharedLibrary,
+    CopyFiles,
     RepositoryTarget,
     PreBuildTarget,
 )

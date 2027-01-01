@@ -1,6 +1,7 @@
 from typing import Iterator, Tuple
 
 from builderer.details.targets.cc_library import CCLibrary
+from builderer.details.targets.copy_files import CopyFiles
 from builderer.details.targets.target import (
     BuildTarget,
     PreBuildTarget,
@@ -55,6 +56,7 @@ class CCSharedLibrary(BuildTarget):
 CCSharedLibrary.allowed_deps_types = (
     CCLibrary,
     CCSharedLibrary,
+    CopyFiles,
     RepositoryTarget,
     PreBuildTarget,
 )

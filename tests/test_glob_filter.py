@@ -4,6 +4,8 @@ from pathlib import Path
 
 from builderer.details.glob_filter import glob_with_exclusions, split_patterns
 
+from factories import make_config
+
 
 class TestGlobFilter(unittest.TestCase):
     def test_split_patterns_separates_bang_prefixed_excludes(self):
@@ -32,7 +34,9 @@ class TestGlobWithExclusions(unittest.TestCase):
         root = self.root.as_posix()
         return [
             Path(p).relative_to(root).as_posix()
-            for p in glob_with_exclusions(self.root, patterns, Path.is_file)
+            for p in glob_with_exclusions(
+                make_config(), self.root, patterns, Path.is_file
+            )
         ]
 
     def test_results_follow_pattern_order_sorted_within_each_pattern(self):

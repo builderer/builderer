@@ -29,6 +29,7 @@ from builderer.details.targets.target import BuildTarget
 from builderer.details.targets.cc_binary import CCBinary
 from builderer.details.targets.cc_library import CCLibrary
 from builderer.details.targets.cc_shared_library import CCSharedLibrary
+from builderer.details.targets.copy_files import CopyFiles
 from builderer.details.targets.metal_library import MetalLibrary
 from builderer.details.targets.swift_binary import SwiftBinary
 from builderer.details.targets.swift_cc_module import SwiftCcModule
@@ -201,6 +202,11 @@ class TargetInfo:
                 f"cc_shared_library '{package.name}:{target.name}' is not supported "
                 f"by the Xcode generator"
             )
+        if isinstance(target, CopyFiles):
+            raise ValueError(
+                f"copy_files '{package.name}:{target.name}' is not supported "
+                f"by the Xcode generator"
+            )
         sources: List[str] = []
         headers: List[str] = []
         resources: List[Tuple[str, str]] = []
@@ -254,7 +260,7 @@ class TargetInfo:
             app_source_set.update(str(p) for p in binary_sources)
             sources = sorted(app_source_set)
             # Merged (src, dst) resource pairs from the app's file_groups.
-            resources = target.resolve_resources(workspace, package)
+            resources = target.resolve_resources(workspace, package, base_config)
             product_type = ProductType.APPLICATION
             file_type = FileType.APP
         elif isinstance(target, MetalLibrary):

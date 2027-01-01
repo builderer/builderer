@@ -1,10 +1,16 @@
 """In-memory behavioral tests for file_group: strip_prefix -> (src, dst) resolution,
 and how apple_application merges file_groups into structure-preserving resources."""
 
+import contextlib
+import io
+import tempfile
 import unittest
 from pathlib import Path
 
+from builderer import Case, Condition, Optional, Switch
 from builderer.details.targets.file_group import FileGroup
+from builderer.details.tools.sources import sources_main
+from builderer.details.variable_expansion import bake_config, bake_variants
 from builderer.generators.make.target_mk import TargetMk
 from builderer.generators.xcode.model import DstSubfolderSpec, PBXCopyFilesBuildPhase
 from builderer.generators.xcode.model_builder import generate_xcode_project
@@ -12,10 +18,13 @@ from builderer.generators.xcode.model_builder import generate_xcode_project
 from factories import (
     make_apple_application,
     make_cc_binary,
+    make_cc_library,
     make_config,
     make_package,
     make_workspace,
 )
+
+CONFIG = make_config(architecture="x64", build_config="debug")
 
 
 def _file_group(name, *, srcs, strip_prefix="", workspace_root="pkg"):
@@ -57,7 +66,7 @@ class TestResourceDestinations(unittest.TestCase):
     def test_default_strip_prefix_keeps_full_package_relative_path(self):
         fg = _file_group("data", srcs=["pkg/assets/textures/oak.png"])
         self.assertEqual(
-            fg.resource_destinations(),
+            fg.resource_destinations(CONFIG),
             [("pkg/assets/textures/oak.png", "assets/textures/oak.png")],
         )
 
@@ -68,7 +77,7 @@ class TestResourceDestinations(unittest.TestCase):
             srcs=["pkg/assets/textures/oak.png", "pkg/assets/app.icon"],
         )
         self.assertEqual(
-            fg.resource_destinations(),
+            fg.resource_destinations(CONFIG),
             [
                 ("pkg/assets/textures/oak.png", "textures/oak.png"),
                 # directly under prefix -> flat
@@ -85,7 +94,7 @@ class TestResourceDestinations(unittest.TestCase):
             srcs=["pkg/../sandbox/gen/a.icon", "pkg/../sandbox/gen/sub/b.icon"],
         )
         self.assertEqual(
-            fg.resource_destinations(),
+            fg.resource_destinations(CONFIG),
             [
                 ("pkg/../sandbox/gen/a.icon", "a.icon"),
                 ("pkg/../sandbox/gen/sub/b.icon", "sub/b.icon"),
@@ -95,7 +104,115 @@ class TestResourceDestinations(unittest.TestCase):
     def test_source_outside_strip_prefix_errors(self):
         fg = _file_group("data", strip_prefix="assets", srcs=["pkg/other/x.bin"])
         with self.assertRaisesRegex(ValueError, "not under"):
-            fg.resource_destinations()
+            fg.resource_destinations(CONFIG)
+
+    def test_unmatched_optional_strip_prefix_strips_nothing(self):
+        fg = _file_group(
+            "data",
+            strip_prefix=Optional(Condition(architecture="ARM64"), "assets"),
+            srcs=["pkg/assets/a.bin"],
+        )
+        self.assertEqual(
+            fg.resource_destinations(CONFIG), [("pkg/assets/a.bin", "assets/a.bin")]
+        )
+
+
+class TestVariants(unittest.TestCase):
+    """architecture/build_config conditionals, globbed by the workspace"""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        for name in ["x64/core.dll", "x64/layers.dll", "arm64/core.dll"]:
+            path = self.root / "pkg/bin" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(name)
+        self.config = make_config(
+            architecture=["x64", "ARM64"], build_config=["debug", "release"]
+        )
+
+    def _configure(self, target):
+        target.workspace_root = (self.root / "pkg").as_posix()
+        workspace = make_workspace([make_package("pkg", [target])])
+        workspace.root = self.root
+        workspace.configure(self.config)
+        return workspace
+
+    def _runtime(self):
+        return _file_group(
+            "runtime",
+            strip_prefix=Switch(
+                Case(Condition(architecture="x64"), "bin/x64"),
+                Case(Condition(architecture="ARM64"), "bin/arm64"),
+            ),
+            srcs=[
+                Switch(
+                    Case(Condition(architecture="x64"), "bin/x64/*.dll"),
+                    Case(Condition(architecture="ARM64"), "bin/arm64/*.dll"),
+                ),
+                # an exclude applies to the whole field, not just its own entry
+                Optional(Condition(build_config="release"), "!**/layers.dll"),
+            ],
+        )
+
+    def test_each_variant_globs_its_own_files(self):
+        runtime = self._runtime()
+        self._configure(runtime)
+        bin_dir = (self.root / "pkg/bin").as_posix()
+        x64_core = (f"{bin_dir}/x64/core.dll", "core.dll")
+        x64_layers = (f"{bin_dir}/x64/layers.dll", "layers.dll")
+        arm64_core = (f"{bin_dir}/arm64/core.dll", "core.dll")
+        for arch, build_config, expected in [
+            ("x64", "debug", [x64_core, x64_layers]),
+            ("x64", "release", [x64_core]),
+            ("ARM64", "debug", [arm64_core]),
+            ("ARM64", "release", [arm64_core]),
+        ]:
+            with self.subTest(arch=arch, build_config=build_config):
+                variant = bake_config(
+                    self.config, architecture=arch, build_config=build_config
+                )
+                self.assertEqual(runtime.resource_destinations(variant), expected)
+
+    def test_branches_no_variant_selects_are_not_evaluated(self):
+        # they may name targets and env values that only exist in other configurations
+        windows = Condition(platform="windows", build_config="debug")
+        x86 = Condition(architecture="x86")
+        runtime = _file_group(
+            "runtime",
+            strip_prefix=Switch(
+                Case(windows, "{WindowsSDK:Repo}/bin"), Case(Condition(), "bin/x64")
+            ),
+            srcs=[
+                "bin/x64/core.dll",
+                Optional(windows, "{WindowsSDK:Repo}/bin/*.dll"),
+                Optional(x86, "{__env__:X86_SDK}/*.dll"),
+            ],
+        )
+        self.config.platform = "linux"
+        self._configure(runtime)
+        for variant in bake_variants(self.config):
+            self.assertEqual(
+                [dst for _, dst in runtime.resource_destinations(variant)],
+                ["core.dll"],
+            )
+
+    def test_sources_lists_the_files_of_every_variant_once(self):
+        workspace = self._configure(self._runtime())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            sources_main(workspace, self.config, [], [], [])
+        self.assertEqual(out.getvalue().count("core.dll"), 2)
+        self.assertEqual(out.getvalue().count("layers.dll"), 1)
+        self.assertIn("Total : 3 lines", out.getvalue())
+
+    def test_other_targets_reject_variant_path_fields(self):
+        lib = make_cc_library(
+            "lib", srcs=[Optional(Condition(architecture="x64"), "x64.cpp")]
+        )
+        with self.assertRaisesRegex(ValueError, "pkg:lib.source: only file_group"):
+            self._configure(lib)
 
 
 class TestAppleApplicationResources(unittest.TestCase):
@@ -108,7 +225,7 @@ class TestAppleApplicationResources(unittest.TestCase):
         icons = _file_group("icons", strip_prefix="res", srcs=["pkg/res/app.icon"])
         app, pkg, ws = _app([":tex", ":icons"], [tex, icons])
         self.assertEqual(
-            app.resolve_resources(ws, pkg),
+            app.resolve_resources(ws, pkg, CONFIG),
             [
                 ("pkg/res/app.icon", "app.icon"),
                 ("pkg/assets/textures/oak.png", "textures/oak.png"),
@@ -120,12 +237,12 @@ class TestAppleApplicationResources(unittest.TestCase):
         b = _file_group("b", strip_prefix="d2", srcs=["pkg/d2/config.json"])
         app, pkg, ws = _app([":a", ":b"], [a, b])
         with self.assertRaisesRegex(ValueError, "collision"):
-            app.resolve_resources(ws, pkg)
+            app.resolve_resources(ws, pkg, CONFIG)
 
     def test_resolve_resources_rejects_non_file_group_label(self):
         app, pkg, ws = _app([":bin"], [])  # the binary is not a file_group
         with self.assertRaisesRegex(ValueError, "must reference a file_group"):
-            app.resolve_resources(ws, pkg)
+            app.resolve_resources(ws, pkg, CONFIG)
 
 
 class TestMakeResourceCopies(unittest.TestCase):

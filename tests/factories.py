@@ -15,6 +15,8 @@ from builderer.details.targets.apple_application import AppleApplication
 from builderer.details.targets.cc_binary import CCBinary
 from builderer.details.targets.cc_library import CCLibrary
 from builderer.details.targets.cc_shared_library import CCSharedLibrary
+from builderer.details.targets.copy_files import CopyFiles
+from builderer.details.targets.file_group import FileGroup
 from builderer.details.targets.target import Target
 from builderer.details.workspace import Workspace
 
@@ -70,6 +72,22 @@ def make_apple_application(
         name=name,
         binary=binary,
         info_plist=info_plist,
+        workspace_root=workspace_root,
+        **kwargs,
+    )
+
+
+def make_file_group(name: str, *, workspace_root: str = "pkg", **kwargs) -> FileGroup:
+    return FileGroup(name=name, workspace_root=workspace_root, **kwargs)
+
+
+def make_copy_files(
+    name: str, *, files: list, output_dir, workspace_root: str = "pkg", **kwargs
+) -> CopyFiles:
+    return CopyFiles(
+        name=name,
+        files=files,
+        output_dir=output_dir,
         workspace_root=workspace_root,
         **kwargs,
     )

@@ -1,8 +1,9 @@
 from typing import List, Optional, Union
 
+from builderer import Config
 from builderer.conditional import ConditionalValue
 from builderer.details.targets.cc_binary import CCBinary
-from builderer.details.targets.file_group import FileGroup
+from builderer.details.targets.file_group import FileGroup, merge_file_groups
 from builderer.details.targets.metal_library import MetalLibrary
 from builderer.details.targets.swift_binary import SwiftBinary
 from builderer.details.targets.target import (
@@ -154,26 +155,8 @@ class AppleApplication(BuildTarget):
     # Merged (src, dst) resource pairs from the referenced file_groups. dst is the
     # POSIX in-bundle path, computed once here so both generators emit identical
     # layouts; raises on a destination collision, naming both sources.
-    def resolve_resources(self, workspace, package):
-        dst_to_src: dict[str, str] = {}
-        for label in self.resources:
-            _, file_group = workspace.find_target(label, package)
-            if not isinstance(file_group, FileGroup):
-                raise ValueError(
-                    f"AppleApplication '{self.name}' resources entry '{label}' "
-                    f"must reference a file_group target"
-                )
-            for src, dst in file_group.resource_destinations():
-                existing = dst_to_src.get(dst)
-                if existing is not None and existing != src:
-                    raise ValueError(
-                        f"AppleApplication '{self.name}' resource collision at "
-                        f"'{dst}': '{existing}' and '{src}' both map there"
-                    )
-                dst_to_src[dst] = src
-        return sorted(
-            ((src, dst) for dst, src in dst_to_src.items()), key=lambda p: p[1]
-        )
+    def resolve_resources(self, workspace, package, config: Config):
+        return merge_file_groups(workspace, package, self, self.resources, config)
 
 
 # An app wraps one cc/swift binary, embeds metal_library metallibs, and copies

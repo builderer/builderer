@@ -34,6 +34,21 @@ def _archive_name_from_url(url: str) -> str:
     return "archive"
 
 
+# Archive extensions whose format shutil.unpack_archive does not infer on its own.
+_FORMAT_BY_SUFFIX = {
+    ".aar": "zip",
+    ".jar": "zip",
+    ".nupkg": "zip",
+    ".tbz": "bztar",
+    ".whl": "zip",
+}
+
+
+def _unpack_archive(archive_path: Path, destination: Path) -> None:
+    archive_format = _FORMAT_BY_SUFFIX.get(archive_path.suffix.lower())
+    shutil.unpack_archive(str(archive_path), str(destination), format=archive_format)
+
+
 def _select_extracted_root(path: Path) -> Path:
     entries = list(path.iterdir())
     if len(entries) == 1 and entries[0].is_dir():
@@ -59,5 +74,5 @@ class HttpsRepository(RepositoryTarget):
                 f"checksum verification failed for {self.url}: "
                 f"expected {self.sha256}, got {actual_digest}"
             )
-        shutil.unpack_archive(str(archive_path), str(extracted_root))
+        _unpack_archive(archive_path, extracted_root)
         return _select_extracted_root(extracted_root)

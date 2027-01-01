@@ -4,7 +4,7 @@ import os
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
-from typing import Dict, List, Optional, TextIO
+from typing import Dict, List, Optional, TextIO, Tuple
 
 from builderer.details.file_types import C_FAMILY_KINDS, FileKind, file_kind
 from builderer.details.file_utils import write_text_if_changed
@@ -21,6 +21,7 @@ from builderer.details.targets.apple_application import (
 from builderer.details.targets.cc_binary import CCBinary
 from builderer.details.targets.cc_library import CCLibrary
 from builderer.details.targets.cc_shared_library import CCSharedLibrary
+from builderer.details.targets.copy_files import CopyFiles
 from builderer.details.targets.metal_library import MetalLibrary
 from builderer.details.targets.swift_binary import SwiftBinary
 from builderer.details.targets.swift_cc_module import SwiftCcModule
@@ -208,7 +209,7 @@ class TargetMk:
 
     @property
     def has_options(self):
-        return not isinstance(self.target, AppleApplication)
+        return not isinstance(self.target, (AppleApplication, CopyFiles))
 
     @property
     def out_path(self):
@@ -243,6 +244,13 @@ class TargetMk:
         else:
             raise RuntimeError(f"unknown target type {type(self.target)}")
 
+    # Every output building this target makes
+    @property
+    def out_paths(self) -> List[str]:
+        if isinstance(self.target, CopyFiles):
+            return [dst for _, dst in self._copied_files]
+        return [self.out_path]
+
     def var_name(self, prefix: str):
         return f"{prefix}__{flat_target_name(self.package.name, self.target.name)}"
 
@@ -256,8 +264,8 @@ class TargetMk:
         rules = mk_target_build_path(package=self.package, target=self.target)
         return f"$(BUILD_CONFIG_ROOT)/{rules.as_posix()}"
 
-    # The make path of a directory holding a target's sources
-    def source_root_ref(self, path: str) -> str:
+    # The make path of a source file, or of a directory holding sources
+    def source_ref(self, path: str) -> str:
         rel = Path(os.path.relpath(path, self.workspace.root)).as_posix()
         return f"$(WORKSPACE_ROOT)/{rel}"
 
@@ -293,12 +301,16 @@ class TargetMk:
             [
                 f"{self.var_name('RULES')} := {self.rules_ref}\n",
                 "\n",
-                f"{self.phony}: {self.out_path}\n",
+                f"{self.phony}: {' '.join(self.out_paths)}\n",
                 "\n",
             ]
         )
+        if self.requires_linking:
+            self._write_copy_files_prerequisites(file)
         if isinstance(self.target, AppleApplication):
             self._write_apple_application_rules(file)
+        elif isinstance(self.target, CopyFiles):
+            self._write_copy_files_rules(file)
         elif isinstance(self.target, (CCLibrary, CCBinary, CCSharedLibrary)):
             self._write_cc_rules(file, self._cc_settings)
         elif isinstance(self.target, (SwiftLibrary, SwiftBinary)):
@@ -501,7 +513,7 @@ class TargetMk:
         if settings.source_root:
             file.write(
                 f"{self.var_name('SRC_ROOT')} := "
-                f"{self.source_root_ref(settings.source_root)}\n\n"
+                f"{self.source_ref(settings.source_root)}\n\n"
             )
         file.writelines(
             [
@@ -837,7 +849,7 @@ class TargetMk:
         if settings.source_root:
             file.write(
                 f"{self.var_name('SRC_ROOT')} := "
-                f"{self.source_root_ref(settings.source_root)}\n\n"
+                f"{self.source_ref(settings.source_root)}\n\n"
             )
         file.write(f"{self.var_name('METALFLAGS')} := {settings.flags}\n")
 
@@ -920,7 +932,9 @@ class TargetMk:
         # in-bundle path (may include subdirectories) relative to the resources dir.
         resource_pairs = [
             (Path(os.path.relpath(src, self.workspace.root)).as_posix(), dst)
-            for src, dst in self.target.resolve_resources(self.workspace, self.package)
+            for src, dst in self.target.resolve_resources(
+                self.workspace, self.package, self.config
+            )
         ]
         # metal_library deps: each produces a bare <target.name>.metallib file that
         # gets copied into the app's resources dir under that filename.
@@ -970,3 +984,45 @@ class TargetMk:
         for metallib_path, metallib_basename in metal_libs:
             file.write(f"\t@$(CP) {metallib_path} {dst_prefix}/{metallib_basename}\n")
         file.write("\n")
+
+    #
+    # Copied files
+    #
+
+    # (src, dst) make paths of a copy_files target
+    @cached_property
+    def _copied_files(self) -> List[Tuple[str, str]]:
+        return [
+            (self.source_ref(src), f"$(WORKSPACE_ROOT)/{dst}")
+            for src, dst in self.target.resolve_files(
+                self.workspace, self.package, self.config
+            )
+        ]
+
+    # A source can move (e.g. a repository fetched into a new sandbox) and be older
+    # than the last copy, so files are also copied again when rules.mk changes
+    def _write_copy_files_rules(self, file: TextIO):
+        for src, dst in self._copied_files:
+            file.writelines(
+                [
+                    f"{dst}: {src} $({self.var_name('RULES')})\n",
+                    f"\t@$(ECHO) Copying $@\n",
+                    f"\t@$(MKDIR) $(dir $@)\n",
+                    f"\t@$(RM) $@\n",
+                    f"\t@$(CP) $< $@\n",
+                    "\n",
+                ]
+            )
+
+    # Linking brings the copies this target depends on up to date. They are
+    # order-only, so a new copy never forces a relink.
+    def _write_copy_files_prerequisites(self, file: TextIO):
+        copies = [
+            phony_target_name(package, target)
+            for package, target in self.workspace.all_dependencies(
+                self.package, self.target
+            )
+            if isinstance(target, CopyFiles)
+        ]
+        if copies:
+            file.write(f"{self.out_path}: | {' '.join(copies)}\n\n")
